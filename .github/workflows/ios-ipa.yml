@@ -7,6 +7,7 @@ on:
     branches: [ main ]
     paths:
       - 'ScarLog/**'
+      - 'Tests/**'
       - 'project.yml'
       - 'Info.plist'
       - '.github/workflows/ios-ipa.yml'
@@ -37,11 +38,20 @@ jobs:
           echo "marketing=$V" >> "$GITHUB_OUTPUT"
           echo "版本号 = $V (build ${{ github.run_number }})"
 
+      - name: Test diagnostics capture
+        run: |
+          set -euo pipefail
+          swiftc -swift-version 5 -parse-as-library \
+            ScarLog/DiagnosticsCapture.swift Tests/DiagnosticsCaptureTests.swift \
+            -o "$RUNNER_TEMP/scarlog-capture-tests"
+          "$RUNNER_TEMP/scarlog-capture-tests"
+
       - name: Generate Xcode project
         run: xcodegen generate
 
       - name: Build app (unsigned)
         run: |
+          set -euo pipefail
           xcodebuild \
             -project ScarLog.xcodeproj \
             -scheme ScarLog \
