@@ -43,8 +43,8 @@ jobs:
           set -euo pipefail
           swiftc -swift-version 5 -parse-as-library \
             ScarLog/DiagnosticsCapture.swift Tests/DiagnosticsCaptureTests.swift \
-            -o "$RUNNER_TEMP/scarlog-capture-tests"
-          "$RUNNER_TEMP/scarlog-capture-tests"
+            -o "$RUNNER_TEMP/scarlog-capture-tests" 2>&1 | tee capture-tests.log
+          "$RUNNER_TEMP/scarlog-capture-tests" 2>&1 | tee -a capture-tests.log
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -65,13 +65,22 @@ jobs:
             CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             build 2>&1 | tee build.log
 
-      - name: 失败诊断
-        if: failure()
+      - name: Report validation results
+        if: always()
         run: |
-          echo "---- 编译错误（error: 行）----"
-          grep -n -E "error:|fatal error:|No such module" build.log | head -60 || true
-          echo "---- build.log 尾部 120 行 ----"
-          tail -120 build.log || true
+          python3 - <<'PY'
+          from pathlib import Path
+          for name in ('capture-tests.log', 'build.log'):
+              path = Path(name)
+              if not path.exists():
+                  continue
+              lines = path.read_text(errors='replace').splitlines()
+              selected = [line for line in lines if any(term in line for term in ('error:', 'fatal error:', 'FAIL:', 'PASS ', 'Timed out:'))]
+              for line in selected[:80]:
+                  kind = 'notice' if line.startswith('PASS ') else 'error'
+                  message = (name + ': ' + line).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+                  print(f'::{kind}::{message}')
+          PY
 
       - name: Package unsigned IPA
         if: success()
