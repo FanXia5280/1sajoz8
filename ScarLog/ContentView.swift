@@ -85,7 +85,7 @@ struct ContentView: View {
                 }
 
                 if mode == 2 {
-                    Text("连接后自动保存 HUD 系统日志。请保持本 App 在前台，复现问题后点「一键诊断」。")
+                    Text("连接后自动保存 Scar 运行日志。请保持本 App 在前台，复现问题后点「一键诊断」。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .padding(.horizontal)
@@ -204,7 +204,7 @@ struct ContentView: View {
                 Text(mode == 1
                      ? (pkgText.isEmpty ? "点「提取」读取车机的应用列表。" : pkgText)
                      : (model.diagnosticPreview.isEmpty
-                        ? "一键诊断包含：\n• Scar 运行、崩溃和被杀日志\n• Double-HUDData、Double-IPData、CaDouble 等原厂 HUD 记录\n• 连接期间的系统日志与阶段标记\n• 桥接状态、版本和每项读取结果\n\n系统缓冲区与读取权限可能限制内容；失败或无匹配会保留在报告里。"
+                        ? "一键诊断包含：\n• Scar 运行、崩溃和被杀日志\n• 连接期间的系统日志与阶段标记\n• 桥接状态、版本和每项读取结果\n\n系统缓冲区与读取权限可能限制内容；失败或无匹配会保留在报告里。"
                         : model.diagnosticPreview))
                     .font(.system(.caption, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)

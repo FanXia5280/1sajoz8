@@ -114,10 +114,8 @@ private final class CaptureHTTP: URLProtocol {
     }
 }
 
-private let goodHUD = "logcat 中匹配 \"Double-\" 的行：共 1 行，下面列最近 1 行\nI/Double-HUDData( 42): SAME-EVENT\n"
 private func standardReply(_ request: URLRequest) -> CaptureHTTP.Reply {
     let url = request.url!
-    if url.path == "/logdump" { return CaptureHTTP.Reply(goodHUD) }
     if url.port == 8889 && url.path == "/log" { return CaptureHTTP.Reply("SCAR-FIRST\nSCAR-LAST\n") }
     if url.port == 8889 && url.path == "/diag" {
         return CaptureHTTP.Reply("Scar full\ncrash.log: none\nkill.log: none\n")
@@ -135,12 +133,12 @@ private struct DiagnosticsCaptureTests {
         tempFolders.append(url)
         return url
     }
-    private static func engine(_ folder: URL, scar: TimeInterval = 100, hud: TimeInterval = 100,
+    private static func engine(_ folder: URL, scar: TimeInterval = 100,
                                deadline: TimeInterval = 3) -> DiagnosticsCapture {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [CaptureHTTP.self]
         return DiagnosticsCapture(configuration: config, documentsDirectory: folder,
-                                  scarInterval: scar, hudInterval: hud,
+                                  scarInterval: scar,
                                   requestTimeout: 1, resourceTimeout: 2, diagnosticTimeout: deadline)
     }
     private static func stop(_ engine: DiagnosticsCapture) throws {
@@ -152,15 +150,14 @@ private struct DiagnosticsCaptureTests {
     static func main() {
         let tests: [(String, () throws -> Void)] = [
             ("strict host / no scan / direct GET", validationAndDirectHost),
-            ("identical snapshots / single flight / immutable local sharing / gap", journalAndShare),
+            ("single flight / immutable local sharing / gap", journalAndShare),
             ("host reconnect ignores cancelled and queued callbacks", reconnectIsolation),
-            ("partial diagnostic / HUD first / HTTP HTML dump timeout / busy", partialDiagnostic),
+            ("partial diagnostic / HTTP HTML dump timeout / busy", partialDiagnostic),
             ("bounded whole-run deadline and local sharing during network wait", deadlineAndLocalShare),
             ("multi-megabyte bytes preserved / bounded preview / restore", largeLogAndRestore),
             ("FIFO marker survives immediate host switch without stale poll", markerThenHostSwitch),
             ("diagnostic finish includes concurrent marker and background gap", diagnosticJournalAtFinish),
             ("Scar append growth vs restart preserves previous bytes", scarRestartArchive),
-            ("no-match warning persists across Scar success", noMatchIsNotSuccess),
             ("file failure and untrusted metadata are not success", fileAndMetadataFailure)
         ]
         do {
@@ -197,10 +194,9 @@ private struct DiagnosticsCaptureTests {
         try until("first snapshot") { capture.latestLogURL != nil }
         try stop(capture)
         let requests = CaptureHTTP.allRequests
-        try require(requests.count == 2, "One Scar and one HUD initial request only")
+        try require(requests.count == 1, "One Scar initial request only")
         try require(requests.allSatisfy { $0.url?.host == "192.168.8.42" && $0.httpMethod == "GET" }, "Direct host read-only GET")
-        try require(Set(requests.map { $0.url!.path }) == Set(["/log", "/logdump"]), "Only agreed endpoints")
-        try require(requests.first { $0.url?.path == "/logdump" }?.url?.query == "pkg=Double-&n=6000", "Correct legacy filter")
+        try require(Set(requests.map { $0.url!.path }) == Set(["/log"]), "Only agreed endpoints")
     }
 
     private static func journalAndShare() throws {
@@ -209,11 +205,11 @@ private struct DiagnosticsCaptureTests {
             reply.delay = 0.10
             return reply
         }
-        let capture = engine(try directory(), scar: 0.02, hud: 0.02)
+        let capture = engine(try directory(), scar: 0.02)
         var callbackOnMain = true
         capture.onUpdate = { _ in callbackOnMain = callbackOnMain && Thread.isMainThread }
         try capture.connect(host: "192.168.8.42")
-        try until("repeated HUD snapshots") { CaptureHTTP.allRequests.filter { $0.url?.path == "/logdump" }.count >= 3 }
+        try until("repeated Scar snapshots") { CaptureHTTP.allRequests.filter { $0.url?.path == "/log" }.count >= 2 }
         drive(0.13)
         capture.mark("未导航 · HUD无时间")
         capture.setForeground(false)
@@ -224,7 +220,6 @@ private struct DiagnosticsCaptureTests {
         let first: URL = try awaitResult { capture.prepareLogShare(completion: $0) }
         let firstData = try Data(contentsOf: first)
         let firstText = String(decoding: firstData, as: UTF8.self)
-        try require(occurrences("SAME-EVENT", in: firstText) >= 2, "Identical brief snapshots must all remain")
         try require(firstText.contains("MARK: 未导航 · HUD无时间") && firstText.contains("GAP-BEGIN"), "Markers are persisted")
         capture.setForeground(true)
         try until("resumed request") { CaptureHTTP.allRequests.count > count }
@@ -237,7 +232,7 @@ private struct DiagnosticsCaptureTests {
         let firstAfter = try Data(contentsOf: first)
         try require(first != second && firstAfter == firstData, "Unique immutable share files")
         try require(try text(second).contains("GAP-END"), "Resume records the observation gap")
-        try require(copied.contains("SCAR-FIRST") && copied.contains("SAME-EVENT"), "Copy includes full Scar and journal")
+        try require(copied.contains("SCAR-FIRST") && copied.contains("GAP-BEGIN"), "Copy includes full Scar and journal")
         try require(CaptureHTTP.maxConcurrentByURL.values.allSatisfy { $0 == 1 }, "Each poll is single flight when busy")
         try require(callbackOnMain, "All update callbacks on main")
     }
@@ -281,7 +276,6 @@ private struct DiagnosticsCaptureTests {
     private static func partialDiagnostic() throws {
         CaptureHTTP.reset { request in
             let url = request.url!
-            if url.path == "/logdump" { return CaptureHTTP.Reply("dump logcat 失败: SecurityException TEST-DUMP-ERROR\n") }
             if url.port == 8889 { return CaptureHTTP.Reply("SCAR-DIAG-PRESERVED\n") }
             if url.path == "/diag" { return CaptureHTTP.Reply("BRIDGE-503-RAW\n", status: 503) }
             if url.path == "/state" { return CaptureHTTP.Reply("<html>TEST-LOGIN-ERROR</html>", mime: "text/html") }
@@ -306,16 +300,15 @@ private struct DiagnosticsCaptureTests {
         let count = CaptureHTTP.allRequests.count
         let url: URL = try awaitResult { capture.prepareDiagnosticShare(completion: $0) }
         let report = try text(url)
-        try require(count == 6 && CaptureHTTP.allRequests.count == count, "Busy diagnostic cannot duplicate requests; share is local")
-        try require(CaptureHTTP.allRequests.first?.url?.path == "/logdump", "HUD ring captured before large Scar download")
-        for raw in ["TEST-DUMP-ERROR", "SCAR-DIAG-PRESERVED", "BRIDGE-503-RAW", "TEST-LOGIN-ERROR", "BRIDGE-LOG-KEPT"] {
+        try require(count == 5 && CaptureHTTP.allRequests.count == count, "Busy diagnostic cannot duplicate requests; share is local")
+        for raw in ["SCAR-DIAG-PRESERVED", "BRIDGE-503-RAW", "TEST-LOGIN-ERROR", "BRIDGE-LOG-KEPT"] {
             try require(report.contains(raw), "Keep each raw body: \(raw)")
         }
-        try require(occurrences("Request URL:", in: report) >= 6, "Every segment records request URL")
-        try require(occurrences("Phone start ISO:", in: report) >= 6 && occurrences("Phone end ISO:", in: report) >= 6, "Every segment timestamps")
+        try require(occurrences("Request URL:", in: report) >= 5, "Every segment records request URL")
+        try require(occurrences("Phone start ISO:", in: report) >= 5 && occurrences("Phone end ISO:", in: report) >= 5, "Every segment timestamps")
         try require(report.contains("HTTP status: 503") && report.contains("网络失败"), "HTTP and timeout are explicit")
-        try require(report.contains("部分诊断：4/6") && status.contains("部分诊断"), "Never classify partial as complete success")
-        try require(report.contains("test-phone-version") && report.contains("最近 6000 行"), "Context and limitations in artifact")
+        try require(report.contains("部分诊断：3/5") && status.contains("部分诊断"), "Never classify partial as complete success")
+        try require(report.contains("test-phone-version"), "Context in artifact")
         try stop(capture)
     }
 
@@ -329,14 +322,14 @@ private struct DiagnosticsCaptureTests {
         let old = capture.currentDiagnosticURL!
         let oldBytes = try Data(contentsOf: old)
         CaptureHTTP.reset { request in
-            if request.url!.path == "/logdump" {
+            if request.url?.port == 8765 && request.url?.path == "/diag" {
                 var reply = CaptureHTTP.Reply(""); reply.neverFinishes = true; return reply
             }
             return standardReply(request)
         }
         let started = Date()
         try capture.collectDiagnostic(host: "10.0.0.5")
-        try until("hanging HUD request") { CaptureHTTP.activeCount == 1 }
+        try until("hanging diagnostic request") { CaptureHTTP.activeCount == 1 }
         let count = CaptureHTTP.allRequests.count
         let log: URL = try awaitResult { capture.prepareLogShare(completion: $0) }
         let diagnostic: URL = try awaitResult { capture.prepareDiagnosticShare(completion: $0) }
@@ -347,7 +340,7 @@ private struct DiagnosticsCaptureTests {
         try until("whole-run deadline", timeout: 2) { capture.currentDiagnosticURL != old }
         try require(Date().timeIntervalSince(started) < 1.5, "Whole diagnostic has bounded deadline")
         let partial = try text(capture.currentDiagnosticURL!)
-        try require(partial.contains("达到总时限") && occurrences("Request URL:", in: partial) >= 6, "Deadline preserves all uncompleted segment reasons")
+        try require(partial.contains("达到总时限") && occurrences("Request URL:", in: partial) >= 5, "Deadline preserves all uncompleted segment reasons")
         try require(try Data(contentsOf: old) == oldBytes, "New report never mutates old file")
         try stop(capture)
     }
@@ -414,9 +407,9 @@ private struct DiagnosticsCaptureTests {
 
     private static func markerThenHostSwitch() throws {
         CaptureHTTP.reset { request in
-            if request.url?.path == "/logdump" {
-                let value = request.url?.host == "10.0.0.12" ? "OLD-HUD-LATE" : "NEW-HUD-ONLY"
-                return CaptureHTTP.Reply(goodHUD + value + "\n", delay: 0.12)
+            if request.url?.path == "/log" && request.url?.port == 8889 {
+                let value = request.url?.host == "10.0.0.12" ? "OLD-SCAR-LATE" : "NEW-SCAR-ONLY"
+                return CaptureHTTP.Reply(value + "\n", delay: 0.12)
             }
             return standardReply(request)
         }
@@ -424,8 +417,8 @@ private struct DiagnosticsCaptureTests {
         var status = ""
         capture.onUpdate = { update in if let value = update.status { status = value } }
         try capture.connect(host: "10.0.0.12")
-        try until("old host saved") { capture.latestLogURL != nil && status.contains("HUD：已保存") }
-        let oldJournal = capture.latestLogURL!.deletingLastPathComponent().appendingPathComponent("hud-journal.txt")
+        try until("old host saved") { capture.latestLogURL != nil }
+        let oldJournal = capture.latestLogURL!.deletingLastPathComponent().appendingPathComponent("journal.txt")
         let oldLog = capture.latestLogURL!
         capture.mark("STAGE-BEFORE-HOST-SWITCH")
         try capture.connect(host: "10.0.0.13")
@@ -435,13 +428,13 @@ private struct DiagnosticsCaptureTests {
         let shared: URL = try awaitResult { capture.prepareLogShare(completion: $0) }
         let current = try text(shared)
         try require(try text(oldJournal).contains("STAGE-BEFORE-HOST-SWITCH"), "Marker is written to the session before the queued connect")
-        try require(current.contains("NEW-HUD-ONLY") && !current.contains("OLD-HUD-LATE")
+        try require(current.contains("NEW-SCAR-ONLY") && !current.contains("OLD-SCAR-LATE")
                     && !current.contains("STAGE-BEFORE-HOST-SWITCH"), "Old marker/poll cannot migrate to new host")
     }
 
     private static func diagnosticJournalAtFinish() throws {
         CaptureHTTP.reset { request in
-            if request.url?.port == 8889 && request.url?.path == "/diag" {
+            if request.url?.port == 8765 && request.url?.path == "/diag" {
                 var reply = CaptureHTTP.Reply("")
                 reply.neverFinishes = true
                 return reply
@@ -452,18 +445,17 @@ private struct DiagnosticsCaptureTests {
         try capture.connect(host: "10.0.0.11")
         try until("local Scar before diagnostic") { capture.latestLogURL != nil }
         try capture.collectDiagnostic(host: "10.0.0.11")
-        try until("Scar diagnostic is waiting after completed HUD") {
-            CaptureHTTP.allRequests.contains { $0.url?.port == 8889 && $0.url?.path == "/diag" }
+        try until("diagnostic is waiting on a hanging segment") {
+            CaptureHTTP.allRequests.contains { $0.url?.port == 8765 && $0.url?.path == "/diag" }
         }
         capture.mark("DURING-DIAGNOSTIC-STAGE")
         capture.setForeground(false)
         try until("background partial report") { capture.currentDiagnosticURL != nil }
         let report = try text(capture.currentDiagnosticURL!)
         try require(report.contains("DURING-DIAGNOSTIC-STAGE") && report.contains("GAP-BEGIN"), "Final journal includes markers and pause after collection started")
-        try require(report.contains("SAME-EVENT") && report.contains("进入后台"), "Completed raw segment survives cancellation")
         try require(report.contains("SCAR-FIRST\nSCAR-LAST\n") && report.contains("Phone file modified ISO:")
                     && report.contains("非本次 /diag 应答"), "Failed network diagnostic still includes same-session local Scar bytes with provenance")
-        try require(report.contains("部分诊断：5/6"), "Remaining segments are explicitly incomplete")
+        try require(report.contains("部分诊断：4/5"), "Remaining segments are explicitly incomplete")
         try stop(capture)
     }
 
@@ -498,27 +490,6 @@ private struct DiagnosticsCaptureTests {
         try require(after.filter { $0.lastPathComponent.hasPrefix("scar-archive-") }.count == 1, "Only divergent snapshot needs archive")
     }
 
-    private static func noMatchIsNotSuccess() throws {
-        CaptureHTTP.reset { request in
-            if request.url?.path == "/logdump" {
-                return CaptureHTTP.Reply("logcat 中匹配 \"Double-\" 的行：共 0 行，下面列最近 0 行\n（没有匹配 —— 可能命令没打日志，或缓冲区已被冲掉）\n")
-            }
-            return standardReply(request)
-        }
-        let capture = engine(try directory(), scar: 0.03, hud: 100)
-        var status = ""
-        capture.onUpdate = { update in if let value = update.status { status = value } }
-        try capture.connect(host: "10.0.0.7")
-        try until("no-match warning") { status.contains("没有匹配") }
-        drive(0.12)
-        try require(status.contains("没有匹配") && status.contains("Scar："), "Scar successes cannot erase HUD warning")
-        try capture.collectDiagnostic(host: "10.0.0.7")
-        try until("no-match diagnostic") { capture.currentDiagnosticURL != nil }
-        let diagnostic = try text(capture.currentDiagnosticURL!)
-        try require(diagnostic.contains("部分诊断：1/6") && diagnostic.contains("共 0 行"), "No-match body preserved as incomplete evidence")
-        try stop(capture)
-    }
-
     private static func fileAndMetadataFailure() throws {
         CaptureHTTP.reset(standardReply)
         let blocked = try directory()
@@ -540,7 +511,7 @@ private struct DiagnosticsCaptureTests {
         let root = unsafe.appendingPathComponent("诊断")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let metadata = """
-        {"version":1,"log":{"session":"../outside","name":"secret.txt","host":"10.0.0.9"},"lastSync":"","scarStatus":"x","hudStatus":"y"}
+        {"version":1,"log":{"session":"../outside","name":"secret.txt","host":"10.0.0.9"},"lastSync":"","scarStatus":"x"}
         """
         try Data(metadata.utf8).write(to: root.appendingPathComponent("latest.json"))
         let guarded = engine(unsafe)

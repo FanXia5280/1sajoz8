@@ -42,13 +42,12 @@ final class DiagnosticsCapture {
         var diagnostic: Reference?
         var lastSync = ""
         var scarStatus = "Scar：尚未同步"
-        var hudStatus = "HUD：尚未采样"
     }
     private final class CaptureSession {
         let id: String
         let host: String
         let folder: URL
-        var journal: URL { folder.appendingPathComponent("hud-journal.txt") }
+        var journal: URL { folder.appendingPathComponent("journal.txt") }
         init(id: String, host: String, folder: URL) {
             self.id = id; self.host = host; self.folder = folder
         }
@@ -57,7 +56,6 @@ final class DiagnosticsCapture {
         let title: String
         let port: Int
         let path: String
-        var isHUD: Bool { path.hasPrefix("/logdump?") }
         func url(_ host: String) -> URL { URL(string: "http://\(host):\(port)\(path)")! }
     }
     private struct ResponseInfo {
@@ -99,10 +97,7 @@ final class DiagnosticsCapture {
     }
 
     private static let scar = Endpoint(title: "Scar 完整运行日志", port: 8889, path: "/log")
-    private static let hud = Endpoint(title: "HUD / Double 系统日志快照", port: 8765,
-                                      path: "/logdump?pkg=Double-&n=6000")
     private static let endpoints = [
-        hud, // Preserve the short-lived OEM ring before downloading the large Scar report.
         Endpoint(title: "Scar 运行日志 + crash.log + kill.log", port: 8889, path: "/diag"),
         Endpoint(title: "CarDash 桥接诊断", port: 8765, path: "/diag"),
         Endpoint(title: "CarDash 当前状态", port: 8765, path: "/state"),
@@ -112,7 +107,6 @@ final class DiagnosticsCapture {
     private static let notes = """
     采集说明：所有 HTTP 请求均为只读 GET，直接访问用户填写的 IPv4；不扫描网络、不发送 Android 控制命令。
     Scar /log 是车机当前完整缓冲快照，并非无限历史；分享保留收到的全部字节。只有新快照完整保留旧快照作为字节前缀时才直接替换；缩短、重启或缓冲滑动会归档旧快照（可能重叠，不能累加事件数）。归档和旧会话不自动删除。
-    HUD /logdump 旧接口只从系统最近 6000 行筛选 Double-（含 Double-HUDData、Double-IPData、CaDouble-）。
     brief 原文没有原车事件时间；手机 ISO 抓取时间不等于事件时刻。每次原始快照独立保留，不按相同文本去重；重复快照可能有重叠，不能据此统计事件次数。
     没有匹配不证明原车没有回包，也可能是日志未打印、权限受限或缓冲已覆盖。HTTP 2xx 也不保证业务 dump 成功。
     iOS 后台会暂停采样；GAP 标记表示未观察区间，恢复后无法补回已被车机覆盖的日志。进程被系统终止时也可能存在未标定的空档。
@@ -123,7 +117,6 @@ final class DiagnosticsCapture {
     private let lock = NSLock()
     private let root: URL
     private let scarInterval: TimeInterval
-    private let hudInterval: TimeInterval
     private let requestTimeout: TimeInterval
     private let diagnosticTimeout: TimeInterval
     private let network: URLSession
@@ -145,9 +138,7 @@ final class DiagnosticsCapture {
     private var controlEpoch: UInt64 = 0 // Epoch of the control command already processed by io.
     private var pausedAt: String?
     private var scarTimer: DispatchSourceTimer?
-    private var hudTimer: DispatchSourceTimer?
     private var scarTask: URLSessionDownloadTask?
-    private var hudTask: URLSessionDownloadTask?
     private var diagnosticTask: URLSessionDownloadTask?
     private var diagnostic: DiagnosticRun?
     private var diagnosticDeadline: DispatchSourceTimer?
@@ -170,7 +161,7 @@ final class DiagnosticsCapture {
     var currentDiagnosticURL: URL? { locked { publicDiagnostic } }
 
     init(configuration: URLSessionConfiguration = .ephemeral, documentsDirectory: URL? = nil,
-         scarInterval: TimeInterval = 2, hudInterval: TimeInterval = 3,
+         scarInterval: TimeInterval = 2,
          requestTimeout: TimeInterval = 20, resourceTimeout: TimeInterval = 30,
          diagnosticTimeout: TimeInterval = 60,
          onUpdate: ((CaptureUpdate) -> Void)? = nil) {
@@ -178,7 +169,6 @@ final class DiagnosticsCapture {
                                                                        in: .userDomainMask)[0]
         root = documents.appendingPathComponent("诊断", isDirectory: true)
         self.scarInterval = max(0.01, scarInterval)
-        self.hudInterval = max(0.01, hudInterval)
         self.requestTimeout = max(0.05, requestTimeout)
         self.diagnosticTimeout = max(0.05, diagnosticTimeout)
         callback = onUpdate
@@ -198,7 +188,7 @@ final class DiagnosticsCapture {
     }
 
     deinit {
-        scarTimer?.cancel(); hudTimer?.cancel(); diagnosticDeadline?.cancel()
+        scarTimer?.cancel(); diagnosticDeadline?.cancel()
         network.invalidateAndCancel()
     }
 
@@ -224,9 +214,8 @@ final class DiagnosticsCapture {
                 let session = try self.makeSession(host: host)
                 self.active = session
                 self.connected = true
-                self.metadata.journal = self.reference(session, "hud-journal.txt")
+                self.metadata.journal = self.reference(session, "journal.txt")
                 self.metadata.scarStatus = "Scar：等待 \(host) 同步（旧快照仍可分享）"
-                self.metadata.hudStatus = "HUD：等待首次采样"
                 try self.persist()
                 self.publish(CaptureUpdate(status: self.status(), hasLog: true), connection: epochs.0)
                 if self.foreground { self.startTimers(epoch: epochs.0) }
@@ -285,7 +274,6 @@ final class DiagnosticsCapture {
             if self.appendEvent("MARK: \(bounded)") {
                 self.publish(CaptureUpdate(status: "阶段已保存；\(self.status())", hasLog: true),
                              connection: epoch)
-                if self.connected && self.foreground { self.pollHUD(epoch: epoch) }
             }
         }
     }
@@ -309,7 +297,7 @@ final class DiagnosticsCapture {
                     session = try self.makeSession(host: host)
                     if !self.connected {
                         self.active = session
-                        self.metadata.journal = self.reference(session, "hud-journal.txt")
+                        self.metadata.journal = self.reference(session, "journal.txt")
                         try self.persist()
                     }
                 }
@@ -377,8 +365,7 @@ final class DiagnosticsCapture {
         guard validConnection(epoch), connected, foreground else { return }
         cancelPolling()
         scarTimer = timer(every: scarInterval) { [weak self] in self?.pollScar(epoch: epoch) }
-        hudTimer = timer(every: hudInterval) { [weak self] in self?.pollHUD(epoch: epoch) }
-        pollScar(epoch: epoch); pollHUD(epoch: epoch)
+        pollScar(epoch: epoch)
     }
     private func timer(every interval: TimeInterval, action: @escaping () -> Void) -> DispatchSourceTimer {
         let timer = DispatchSource.makeTimerSource(queue: io)
@@ -389,9 +376,7 @@ final class DiagnosticsCapture {
     }
     private func cancelPolling() {
         scarTimer?.cancel(); scarTimer = nil
-        hudTimer?.cancel(); hudTimer = nil
         scarTask?.cancel(); scarTask = nil
-        hudTask?.cancel(); hudTask = nil
     }
     private func stopConnection(reason: String) {
         cancelPolling()
@@ -438,34 +423,10 @@ final class DiagnosticsCapture {
             } catch { self.fileFailure(error, connection: epoch) }
         }
     }
-    private func pollHUD(epoch: UInt64) {
-        guard validConnection(epoch), connected, foreground, hudTask == nil,
-              let session = active else { return }
-        if let run = diagnostic, run.index < Self.endpoints.count,
-           Self.endpoints[run.index].isHUD { return }
-        let start = iso()
-        hudTask = download(Self.hud, host: session.host) { [weak self] file, response, error in
-            guard let self = self, self.validConnection(epoch) else { return }
-            self.hudTask = nil
-            do {
-                let info = try self.inspect(Self.hud, host: session.host, start: start,
-                                            file: file, response: response, error: error)
-                // Intentionally append every snapshot, including repeated identical brief text.
-                try self.appendResponse(info, file: file, to: session.journal)
-                self.metadata.hudStatus = "HUD：\(info.result)（手机 \(info.end)）"
-                try self.persist()
-                self.publish(CaptureUpdate(status: self.status(), hasLog: true), connection: epoch)
-            } catch { self.fileFailure(error, connection: epoch) }
-            self.pumpDiagnostic()
-        }
-    }
-
     private func pumpDiagnostic() {
         guard let run = diagnostic, validDiagnostic(run.epoch), diagnosticTask == nil else { return }
         guard run.index < Self.endpoints.count else { finishDiagnostic(run); return }
         let endpoint = Self.endpoints[run.index]
-        // A pending diagnostic HUD request gets the next slot after an existing poll completes.
-        if endpoint.isHUD && hudTask != nil { return }
         let start = iso()
         run.requestStarted = start
         diagnosticTask = download(endpoint, host: run.session.host) { [weak self, weak run] file, response, error in
@@ -476,13 +437,6 @@ final class DiagnosticsCapture {
                 let info = try self.inspect(endpoint, host: run.session.host, start: start,
                                             file: file, response: response, error: error)
                 try self.appendResponse(info, file: file, to: run.draft)
-                if endpoint.isHUD {
-                    try self.appendResponse(info, file: file, to: run.session.journal)
-                    if self.active?.id == run.session.id {
-                        self.metadata.hudStatus = "HUD：\(info.result)（手机 \(info.end)）"
-                        try self.persist()
-                    }
-                }
                 if !info.success { run.failures += 1 }
                 run.requestStarted = nil
                 run.index += 1
@@ -528,7 +482,7 @@ final class DiagnosticsCapture {
             } else {
                 try append(run.draft, text: "\n[本轮没有已保存的 Scar /log 完整快照；未混入其它会话或 host 的文件]\n")
             }
-            try append(run.draft, text: "\n===== 本轮 journal 截至 \(iso())（Host: \(run.session.host)） =====\n包含诊断期间的采样/阶段/GAP/STOP；与上方 HUD 单段可能重叠，不能累加事件数。\n")
+            try append(run.draft, text: "\n===== 本轮 journal 截至 \(iso())（Host: \(run.session.host)） =====\n包含诊断期间的采样/阶段/GAP/STOP；不能累加事件数。\n")
             try copyBytes(run.session.journal, to: run.draft)
             try append(run.draft, text: "\n===== 采集结果 =====\n\(summary)\nPhone finished ISO: \(iso())\n")
             try FileManager.default.moveItem(at: run.draft, to: run.destination)
@@ -576,14 +530,6 @@ final class DiagnosticsCapture {
                     || lower.hasPrefix("<html") { success = false; result = "收到 HTML 错误页，非日志" }
         else if lower == "not found" || lower.hasPrefix("404 not found") {
             success = false; result = "接口不存在（原文已保留）"
-        } else if endpoint.isHUD {
-            if prefix.contains("dump logcat 失败") || lower.contains("permission denied") {
-                success = false; result = "系统日志 dump 失败（原文已保留）"
-            } else if prefix.contains("没有匹配") || prefix.contains("共 0 行") {
-                success = false; result = "没有匹配（不代表原车无回包；原文已保留）"
-            } else if !prefix.hasPrefix("logcat 中匹配 \"Double-\" 的行：共 ") {
-                success = false; result = "无法确认旧 logdump 响应格式（原文已保留）"
-            }
         } else if prefix.isEmpty { success = false; result = "空响应（原文已保留）" }
         else if endpoint.path == "/logcat" && prefix.contains("监听未启动") {
             success = false; result = "logcat 监听未启动（原文已保留）"
@@ -598,7 +544,7 @@ final class DiagnosticsCapture {
         let folder = root.appendingPathComponent(id, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let session = CaptureSession(id: id, host: host, folder: folder)
-        try createFile(session.journal, text: reportHeader(kind: "本轮 HUD 采样记录", host: host))
+        try createFile(session.journal, text: reportHeader(kind: "本轮采样记录", host: host))
         return session
     }
     private func reference(_ session: CaptureSession, _ name: String) -> Reference {
@@ -709,7 +655,7 @@ final class DiagnosticsCapture {
             try append(partial, text: "\n===== 最近成功 Scar 完整快照（Host: \(ref.host)） =====\n")
             try copyBytes(source, to: partial)
             try append(partial, text: "\n===== Scar 快照结束 =====\n")
-        } else { try append(partial, text: "\n[尚未收到成功的 Scar 完整日志；以下保留本轮 HUD/错误/阶段记录]\n") }
+        } else { try append(partial, text: "\n[尚未收到成功的 Scar 完整日志；以下保留本轮错误/阶段记录]\n") }
         try appendLocalJournal(to: partial)
         try FileManager.default.moveItem(at: partial, to: destination)
         return destination
@@ -754,7 +700,7 @@ final class DiagnosticsCapture {
         try Self.validateHost(ref.host)
         let goodName: Bool
         if kind == "log" { goodName = ref.name == "scar-latest.txt" }
-        else if kind == "journal" { goodName = ref.name == "hud-journal.txt" }
+        else if kind == "journal" { goodName = ref.name == "journal.txt" }
         else {
             let prefix = "diagnostic-"
             let suffix = ".txt"
@@ -829,7 +775,7 @@ final class DiagnosticsCapture {
     private func validConnection(_ epoch: UInt64) -> Bool { locked { connectionEpoch == epoch } }
     private func validDiagnostic(_ epoch: UInt64) -> Bool { locked { diagnosticEpoch == epoch } }
     private func status() -> String {
-        let basic = "\(metadata.scarStatus)\n\(metadata.hudStatus)"
+        let basic = metadata.scarStatus
         return storageWarning.map { "\(basic)\n\($0)" } ?? basic
     }
     private func fileFailure(_ error: Error, connection: UInt64? = nil, diagnostic: UInt64? = nil) {
