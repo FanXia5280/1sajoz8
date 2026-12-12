@@ -4,11 +4,9 @@ import UIKit
 /// File-backed capture keeps network work and full log rendering off the main thread.
 private final class CaptureModel: ObservableObject {
     @Published var logPreview = ""
-    @Published var diagnosticPreview = ""
     @Published var status = ""
     @Published var lastSync = ""
     @Published var hasLog = false
-    @Published var hasDiagnostic = false
     @Published var collecting = false
     let capture = DiagnosticsCapture()
 
@@ -19,11 +17,9 @@ private final class CaptureModel: ObservableObject {
         capture.onUpdate = { [weak self] update in
             guard let self else { return }
             if let value = update.logPreview { self.logPreview = value }
-            if let value = update.diagnosticPreview { self.diagnosticPreview = value }
             if let value = update.status { self.status = value }
             if let value = update.lastSync { self.lastSync = value }
             if let value = update.hasLog { self.hasLog = value }
-            if update.diagnosticReady != nil { self.hasDiagnostic = true }
             if let value = update.isCollecting { self.collecting = value }
         }
     }
@@ -48,8 +44,6 @@ struct ContentView: View {
     @State private var pkgFetching = false
     @State private var packageTask: URLSessionDataTask?
     @State private var packageRequest = UUID()
-    @State private var stage = "未导航"
-    @State private var hudVisible = false
 
     var body: some View {
         NavigationView {
@@ -71,7 +65,6 @@ struct ContentView: View {
                 Picker("内容", selection: $mode) {
                     Text("日志").tag(0)
                     Text("应用列表").tag(1)
-                    Text("诊断").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
@@ -84,31 +77,6 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
                 }
 
-                if mode == 2 {
-                    Text("连接后自动保存 Scar 运行日志。请保持本 App 在前台，复现问题后点「一键诊断」。")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal)
-                    if connected {
-                        HStack(spacing: 8) {
-                            Menu(stage) {
-                                ForEach(["未导航", "开始导航", "已返回 Scar", "结束导航"], id: \.self) { item in
-                                    Button(item) { stage = item }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            Toggle("HUD 有时间", isOn: $hudVisible)
-                                .font(.caption)
-                            Button("记录") {
-                                model.capture.mark("\(stage) · HUD\(hudVisible ? "有" : "无")时间")
-                                message = ""
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        .padding(.horizontal)
-                    }
-                }
-
                 contentPane
                     .background(Color(.secondarySystemBackground))
                     .cornerRadius(10)
@@ -116,11 +84,11 @@ struct ContentView: View {
 
                 if mode == 0 {
                     HStack(spacing: 18) {
-                        Button("复制") { copyCaptured(diagnostic: false) }
-                        Button("分享") { shareCaptured(diagnostic: false) }
+                        Button("复制") { copyCaptured() }
+                        Button("分享") { shareCaptured() }
                     }
                     .disabled(!model.hasLog || preparingFile)
-                } else if mode == 1 {
+                } else {
                     HStack(spacing: 18) {
                         Button(pkgFetching ? "提取中…" : "提取") { fetchPackages() }
                             .disabled(pkgFetching)
@@ -131,15 +99,6 @@ struct ContentView: View {
                         .disabled(pkgText.isEmpty)
                         Button("分享") { sharePackages() }
                             .disabled(pkgText.isEmpty || preparingFile)
-                    }
-                } else {
-                    HStack(spacing: 18) {
-                        Button(model.collecting ? "采集中…" : "一键诊断") { collectDiagnostic() }
-                            .disabled(model.collecting)
-                        Button("复制") { copyCaptured(diagnostic: true) }
-                            .disabled(!model.hasDiagnostic || preparingFile)
-                        Button("分享") { shareCaptured(diagnostic: true) }
-                            .disabled(!model.hasDiagnostic || preparingFile)
                     }
                 }
 
@@ -201,11 +160,7 @@ struct ContentView: View {
             }
         } else {
             ScrollView {
-                Text(mode == 1
-                     ? (pkgText.isEmpty ? "点「提取」读取车机的应用列表。" : pkgText)
-                     : (model.diagnosticPreview.isEmpty
-                        ? "一键诊断包含：\n• Scar 运行、崩溃和被杀日志\n• 连接期间的系统日志与阶段标记\n• 桥接状态、版本和每项读取结果\n\n系统缓冲区与读取权限可能限制内容；失败或无匹配会保留在报告里。"
-                        : model.diagnosticPreview))
+                Text(pkgText.isEmpty ? "点「提取」读取车机的应用列表。" : pkgText)
                     .font(.system(.caption, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()
@@ -244,42 +199,28 @@ struct ContentView: View {
         } catch { message = error.localizedDescription }
     }
 
-    private func collectDiagnostic() {
-        guard let host = validatedHost() else { return }
-        do {
-            try model.capture.collectDiagnostic(host: host)
-            ip = host
-            UserDefaults.standard.set(host, forKey: "carIP")
-            message = "正在汇总诊断，已保存的内容仍可分享"
-        } catch { message = error.localizedDescription }
-    }
-
-    private func shareCaptured(diagnostic: Bool) {
+    private func shareCaptured() {
         preparingFile = true
-        let completed: (Result<URL, Error>) -> Void = { result in
+        model.capture.prepareLogShare { result in
             preparingFile = false
             switch result {
             case .success(let url): sharedFile = SharedLogFile(url: url)
             case .failure(let error): message = error.localizedDescription
             }
         }
-        if diagnostic { model.capture.prepareDiagnosticShare(completion: completed) }
-        else { model.capture.prepareLogShare(completion: completed) }
     }
 
-    private func copyCaptured(diagnostic: Bool) {
+    private func copyCaptured() {
         preparingFile = true
-        let completed: (Result<String, Error>) -> Void = { result in
+        model.capture.readLogText { result in
             preparingFile = false
             switch result {
             case .success(let text):
                 UIPasteboard.general.string = text
-                message = "已复制完整\(diagnostic ? "诊断" : "日志")"
+                message = "已复制完整日志"
             case .failure(let error): message = error.localizedDescription
             }
         }
-        if diagnostic { model.capture.readDiagnosticText(completion: completed) }
-        else { model.capture.readLogText(completion: completed) }
     }
 
     private func fetchPackages() {

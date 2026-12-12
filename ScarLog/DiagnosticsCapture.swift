@@ -407,8 +407,8 @@ final class DiagnosticsCapture {
                     self.metadata.log = self.reference(session, "scar-latest.txt")
                     self.metadata.lastSync = info.end
                     self.metadata.scarStatus = "Scar：\(info.end) 已保存完整快照"
-                    // Record provenance, not another copy of every Scar snapshot.
-                    try self.append(session.journal, text: info.header + "[完整原文存于 scar-latest.txt；随后成功快照会替换此文件]\n")
+                    // 🔴 不再每次成功采样都往 journal 追加 provenance header（2 秒一条会无限累积，
+                    //    导致分享文件越滚越大）。成功快照本就替换 scar-latest.txt，无需重复记录。
                     try self.persist()
                     self.locked { self.publicLog = destination }
                     self.publish(CaptureUpdate(logPreview: try self.preview(destination),

@@ -1,10 +1,12 @@
-# ScarLog 1.0.9 / build 11：移除原厂 Double- 系统日志抓取
+# ScarLog 1.0.10 / build 11：移除「一键诊断」+ 修复分享文件越滚越大
 
-2026-12-10，Asia/Shanghai。
+2026-12-12，Asia/Shanghai。
 
-**本轮改动**：彻底删除 iOS 端的原厂 HUD 系统日志抓取（`/logdump?pkg=Double-&n=6000` 及其 `CaDouble-`/`Double-HUDData`/`Double-IPData` 全部内容）。该抓取是早前「主动抢原厂 HUD 电源/视频区域」方案的配套取证逻辑；该方案已被用户否定、HUD 已恢复 0.13.72 的「Scar 只画透明文字层、不碰原厂」，Double- 数据在 Scar 里已无消费者，且每 3 秒轮询会把大量车道级 socket 字节流重复写进导出文件（一次导出 6MB+，其中 90% 是噪声）。本轮删除后，连接期间只采集 Scar 完整运行日志；诊断页的「HUD 有时间」阶段标记保留（那是用户肉眼观察，与抓日志无关）。
+**本轮改动**：
+1. **移除「一键诊断」**：UI 层删掉诊断 tab（「日志/应用列表/诊断」三段变「日志/应用列表」两段），不再有「一键诊断」按钮、阶段记录、HUD 时间标记。底层 `DiagnosticsCapture` 的诊断方法保留为死代码，以后要恢复只需补 UI 入口。
+2. **修复「点一次分享文件就变大」**：根因是每次成功采样（2 秒一次）都往 journal 追加一行 provenance header，journal 无限累积，分享时整个拼进去。已删除该追加——journal 现在只记录「快照归档」等关键事件，分享文件大小稳定。
 
-**上一版 iOS 1.0.8/build-10**，[未签名IPA](<D:/IPA备份/ScarLog-1.0.8-unsigned.ipa>)已从[GitHub build-10发行](https://github.com/FanXia5280/1sajoz8/releases/tag/build-10)取得并核验；Gitee云更新已完成。云提交 `afe2fcf3a40d922212fd7153c1b43ef9235bb19a`。安装仍需导入LCsgn自签名；可在Scar日志内检查更新。
+**上一版 iOS 1.0.9/build-10**：删除原厂 Double- 日志抓取。
 
 **当前正式云交付：Scar 0.13.80/225**，[Scar-0.13.80.apk](<D:/IPA备份/Scar-0.13.80.apk>) 已按原platform证书构建并推送现有云更新。车机入口：**设置 → 关于 → 检查更新**。Git清单/APK与客户端请求方式HTTP完整回读一致，云提交 `b1a54d1a5fce2a453d2adb698f6126ce96cc8069`，详见[云端Git与客户端整包回读](<D:/IPA备份/_work/hud_transport_20261209/root/cloud-verification.json>)。ScarLog沿用1.0.8/build-10。
 
