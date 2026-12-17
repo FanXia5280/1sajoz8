@@ -1,0 +1,34 @@
+name: Verify live ScarLog update
+on:
+  workflow_dispatch:
+    inputs:
+      expected_version:
+        required: true
+        type: string
+      expected_size:
+        required: true
+        type: string
+      expected_sha256:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify production updater live download
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_SIZE: ${{ inputs.expected_size }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          set -euo pipefail
+          swiftc -swift-version 5 -parse-as-library ScarLog/Updater.swift tools/UpdateLiveReadback.swift -o "$RUNNER_TEMP/scarlog-live-update"
+          "$RUNNER_TEMP/scarlog-live-update"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-live-verification
+          path: ios-live-verified.json
+          if-no-files-found: error
