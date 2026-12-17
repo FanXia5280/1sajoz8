@@ -1,5 +1,8 @@
 name: Verify live ScarLog update
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-update.yml']
   workflow_dispatch:
     inputs:
       expected_version:
@@ -20,9 +23,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify production updater live download
         env:
-          EXPECTED_VERSION: ${{ inputs.expected_version }}
-          EXPECTED_SIZE: ${{ inputs.expected_size }}
-          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+          EXPECTED_VERSION: ${{ inputs.expected_version || '1.0.11' }}
+          EXPECTED_SIZE: ${{ inputs.expected_size || '195282' }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 || '0ae77078b93541aa9fbd46306976712667ed4e9e7e62f7b3ffd3bf0c72483ab7' }}
         run: |
           set -euo pipefail
           swiftc -swift-version 5 -parse-as-library ScarLog/Updater.swift tools/UpdateLiveReadback.swift -o "$RUNNER_TEMP/scarlog-live-update"
