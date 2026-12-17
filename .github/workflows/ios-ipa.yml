@@ -46,6 +46,14 @@ jobs:
             -o "$RUNNER_TEMP/scarlog-capture-tests" 2>&1 | tee capture-tests.log
           "$RUNNER_TEMP/scarlog-capture-tests" 2>&1 | tee -a capture-tests.log
 
+      - name: Test updater validation
+        run: |
+          set -euo pipefail
+          swiftc -swift-version 5 -parse-as-library \
+            ScarLog/Updater.swift Tests/UpdaterTests.swift \
+            -o "$RUNNER_TEMP/scarlog-updater-tests" 2>&1 | tee updater-tests.log
+          "$RUNNER_TEMP/scarlog-updater-tests" 2>&1 | tee -a updater-tests.log
+
       - name: Generate Xcode project
         run: xcodegen generate
 
@@ -70,7 +78,7 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          for name in ('capture-tests.log', 'build.log'):
+          for name in ('capture-tests.log', 'updater-tests.log', 'build.log'):
               path = Path(name)
               if not path.exists():
                   continue
