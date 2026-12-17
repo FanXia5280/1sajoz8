@@ -207,13 +207,19 @@ private struct DiagnosticsCaptureTests {
         }
         let capture = engine(try directory(), scar: 0.02)
         var callbackOnMain = true
-        capture.onUpdate = { _ in callbackOnMain = callbackOnMain && Thread.isMainThread }
+        var backgroundAcknowledged = false
+        capture.onUpdate = { update in
+            callbackOnMain = callbackOnMain && Thread.isMainThread
+            if update.status?.hasPrefix("后台暂停采样") == true { backgroundAcknowledged = true }
+        }
         try capture.connect(host: "192.168.8.42")
         try until("repeated Scar snapshots") { CaptureHTTP.allRequests.filter { $0.url?.path == "/log" }.count >= 2 }
-        drive(0.13)
+        // Pause a request known to have started, then await the IO queue's pause acknowledgement.
+        // An idle transport count alone does not prove the queued foreground change has run.
+        try until("in-flight request to pause") { CaptureHTTP.activeCount == 1 }
         capture.mark("未导航 · HUD无时间")
         capture.setForeground(false)
-        try until("paused requests") { CaptureHTTP.activeCount == 0 }
+        try until("paused requests") { backgroundAcknowledged && CaptureHTTP.activeCount == 0 }
         let count = CaptureHTTP.allRequests.count
         drive(0.12)
         try require(CaptureHTTP.allRequests.count == count, "No sampling in background")
