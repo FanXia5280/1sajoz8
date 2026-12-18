@@ -49,6 +49,7 @@ private final class UpdateHTTP: URLProtocol {
         var responseURL: URL?
         var chunkBytes = 32768
         var hold = false
+        var responseHeaders: [String: String] = [:]
     }
     private static let lock = NSLock()
     private static var route: (URLRequest) -> Reply = { _ in Reply(data: Data(), status: 404) }
@@ -81,15 +82,28 @@ private final class UpdateHTTP: URLProtocol {
             guard !stopped else { instanceLock.unlock(); return }
             instanceLock.unlock()
             if let error = reply.error { client?.urlProtocol(self, didFailWithError: error); return }
+            var responseBody = reply.data
+            var responseHeaders = reply.responseHeaders
+            if reply.status == 206, let raw = request.value(forHTTPHeaderField: "Range") {
+                let bounds = raw.replacingOccurrences(of: "bytes=", with: "").split(separator: "-")
+                if bounds.count == 2, let start = Int(bounds[0]), let end = Int(bounds[1]),
+                   start >= 0, end >= start, end < reply.data.count {
+                    responseBody = reply.data.subdata(in: start..<(end + 1))
+                    if responseHeaders["Content-Range"] == nil {
+                        responseHeaders["Content-Range"] = "bytes \(start)-\(end)/\(reply.data.count)"
+                    }
+                }
+            }
+            if responseHeaders["Content-Length"] == nil { responseHeaders["Content-Length"] = String(responseBody.count) }
             let response = HTTPURLResponse(url: reply.responseURL ?? request.url!, statusCode: reply.status,
-                                           httpVersion: "HTTP/1.1", headerFields: ["Content-Length": String(reply.data.count)])!
+                                           httpVersion: "HTTP/1.1", headerFields: responseHeaders)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             var offset = 0
-            while offset < reply.data.count {
+            while offset < responseBody.count {
                 instanceLock.lock(); let cancelled = stopped; instanceLock.unlock()
                 if cancelled { return }
-                let end = min(offset + reply.chunkBytes, reply.data.count)
-                client?.urlProtocol(self, didLoad: reply.data.subdata(in: offset..<end)); offset = end
+                let end = min(offset + reply.chunkBytes, responseBody.count)
+                client?.urlProtocol(self, didLoad: responseBody.subdata(in: offset..<end)); offset = end
             }
             client?.urlProtocolDidFinishLoading(self)
         }
@@ -136,6 +150,8 @@ private struct UpdaterTests {
             ("HTTP errors cannot mean latest or permit download", manifestHTTPFailures),
             ("invalid JSON/size/MD5 and bounded manifest", manifestValidationFailures),
             ("verified streaming download and atomic replacement", verifiedDownload),
+            ("server ignoring Range falls back to one full response", singleConnectionFallback),
+            ("range retries and malformed headers preserve the existing IPA", rangeRetriesAndMalformedHeaders),
             ("HTTP/size/MD5 failures preserve successful IPA", failedDownloadsPreserveIPA),
             ("immutable expectedInfo during a new check and duplicate download", immutableDownloadIdentity),
             ("wrong response host and transport failure stay failures", responseAndTransportFailures),
@@ -245,12 +261,68 @@ private struct UpdaterTests {
         expected.md5 = expected.md5!.uppercased()
         let old = directory.appendingPathComponent("ScarLog-1.0.11.ipa")
         try Data("previous verified IPA".utf8).write(to: old)
-        UpdateHTTP.reset { _ in UpdateHTTP.Reply(data: body, chunkBytes: 113) }
+        UpdateHTTP.reset { _ in UpdateHTTP.Reply(data: body, status: 206, chunkBytes: 113) }
         let url = try download(engine, expected).get()
         let saved = try Data(contentsOf: url)
         try require(url == old && saved == body, "Only verified bytes replace successful file")
-        try require(UpdateHTTP.requests.count == 1 && UpdateHTTP.requests[0].url?.absoluteString == expected.url, "Preserve download k/v")
-        try require(UpdateHTTP.requests[0].value(forHTTPHeaderField: "Authorization") == nil, "No Bearer header on IPA")
+        let packageRequests = UpdateHTTP.requests.filter { $0.url?.path == UpdateEndpoint.packagePath }
+        try require(packageRequests.count == 6 && packageRequests.allSatisfy { $0.url?.absoluteString == expected.url }, "Six ranges preserve the download k/v")
+        let expectedRanges = (0..<6).map { index -> String in
+            let partSize = (Int64(body.count) + 5) / 6
+            let start = Int64(index) * partSize
+            return "bytes=\(start)-\(min(Int64(body.count) - 1, start + partSize - 1))"
+        }
+        try require(Set(packageRequests.compactMap { $0.value(forHTTPHeaderField: "Range") }) == Set(expectedRanges), "All six exact ranges are requested")
+        try require(packageRequests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil }, "No Bearer header on IPA")
+        try noPartialFiles(directory)
+    }
+
+    private static func singleConnectionFallback() throws {
+        let directory = try folder(); let engine = client(directory); let expected = info()
+        UpdateHTTP.reset { _ in UpdateHTTP.Reply(data: body, status: 200, chunkBytes: 211) }
+        let url = try download(engine, expected).get()
+        try require(try Data(contentsOf: url) == body, "Ignored Range body is verified as one full package")
+        let requests = UpdateHTTP.requests.filter { $0.url?.path == UpdateEndpoint.packagePath }
+        try require(requests.count == 1, "Range fallback uses one connection")
+        let partSize = (Int64(body.count) + 5) / 6
+        try require(requests[0].value(forHTTPHeaderField: "Range") == "bytes=0-\(partSize - 1)", "Fallback begins with the range capability probe")
+        try noPartialFiles(directory)
+    }
+
+    private static func rangeRetriesAndMalformedHeaders() throws {
+        let directory = try folder(); let engine = client(directory); let expected = info()
+        let destination = directory.appendingPathComponent("ScarLog-1.0.11.ipa")
+        let previous = Data("previous verified IPA remains shareable".utf8)
+        try previous.write(to: destination)
+        let partSize = (Int64(body.count) + 5) / 6
+        let probe = "bytes=0-\(partSize - 1)"
+        var probeAttempts = 0
+        UpdateHTTP.reset { request in
+            if request.value(forHTTPHeaderField: "Range") == probe && probeAttempts == 0 {
+                probeAttempts += 1
+                return UpdateHTTP.Reply(data: Data(), status: 503)
+            }
+            return UpdateHTTP.Reply(data: body, status: 206)
+        }
+        let ranged = try download(engine, expected).get()
+        try require(try Data(contentsOf: ranged) == body, "A failed probe retries and then completes all ranges")
+        let requests = UpdateHTTP.requests.filter { $0.url?.path == UpdateEndpoint.packagePath }
+        try require(requests.count == 7, "One failed probe is retried before the five remaining ranges")
+        try require(requests.filter { $0.value(forHTTPHeaderField: "Range") == probe }.count == 2, "Probe has one retry")
+
+        try previous.write(to: destination)
+        let badHeaders = ["Content-Range": "bytes 1-2/\(body.count)"]
+        UpdateHTTP.reset { _ in UpdateHTTP.Reply(data: body, status: 206, responseHeaders: badHeaders) }
+        try expectFailure(try download(engine, expected), .invalidResponse)
+        try require(try Data(contentsOf: destination) == previous, "Malformed Content-Range preserves prior IPA")
+        try require(UpdateHTTP.requests.filter { $0.url?.path == UpdateEndpoint.packagePath }.count == 4,
+                    "Malformed Content-Range permits an initial attempt plus three retries")
+        try noPartialFiles(directory)
+
+        try previous.write(to: destination)
+        UpdateHTTP.reset { _ in UpdateHTTP.Reply(data: body, status: 206, responseHeaders: ["Content-Length": "1"]) }
+        try expectFailure(try download(engine, expected), .invalidResponse)
+        try require(try Data(contentsOf: destination) == previous, "Wrong range length preserves prior IPA")
         try noPartialFiles(directory)
     }
 
@@ -258,7 +330,7 @@ private struct UpdaterTests {
         let directory = try folder(); let engine = client(directory); let expected = info()
         let destination = directory.appendingPathComponent("ScarLog-1.0.11.ipa")
         let good = Data("previous successful IPA remains shareable".utf8); try good.write(to: destination)
-        for code in [206, 302, 401, 403, 404, 500] {
+        for code in [302, 401, 403, 404, 500] {
             UpdateHTTP.reset { _ in UpdateHTTP.Reply(data: body, status: code) }
             try expectFailure(try download(engine, expected), .httpStatus(code))
             try require(try Data(contentsOf: destination) == good, "HTTP failure overwrote successful IPA")

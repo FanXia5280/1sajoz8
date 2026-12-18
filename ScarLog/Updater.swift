@@ -91,6 +91,8 @@ final class UpdateClient {
     typealias ManifestCompletion = (Result<UpdateInfo, UpdateFailure>) -> Void
     typealias DownloadCompletion = (Result<URL, UpdateFailure>) -> Void
     private static let maximumManifestBytes = 64 * 1024
+    private static let rangeConcurrency = 6
+    private static let maximumRangeRetries = 3
     private let endpoint: UpdateEndpoint
     private let directory: URL
     private let queue: OperationQueue
@@ -110,19 +112,40 @@ final class UpdateClient {
     }
 
     private final class PackageTransfer {
-        let task: URLSessionDataTask
+        let url: URL
         let expectedInfo: UpdateInfo
         let stagingURL: URL
         let completion: DownloadCompletion
         var handle: FileHandle?
-        var digest = Insecure.MD5()
-        var received: Int64 = 0
-        var accepted = false
-        init(task: URLSessionDataTask, expectedInfo: UpdateInfo, stagingURL: URL,
-             handle: FileHandle, completion: @escaping DownloadCompletion) {
-            self.task = task; self.expectedInfo = expectedInfo; self.stagingURL = stagingURL
-            self.handle = handle; self.completion = completion
+        let partSize: Int64
+        let partCount: Int
+        var segments: [Int: PackageSegment] = [:]
+        var completedSegments: Set<Int> = []
+        var rangeSupported = false
+        var fallback = false
+
+        init(url: URL, expectedInfo: UpdateInfo, stagingURL: URL, handle: FileHandle,
+             partSize: Int64, partCount: Int, completion: @escaping DownloadCompletion) {
+            self.url = url; self.expectedInfo = expectedInfo; self.stagingURL = stagingURL
+            self.handle = handle; self.partSize = partSize; self.partCount = partCount
+            self.completion = completion
         }
+    }
+
+    private final class PackageSegment {
+        var task: URLSessionDataTask
+        let index: Int
+        let start: Int64
+        let end: Int64
+        var received: Int64 = 0
+        var retries = 0
+        var accepted = false
+        var fallback = false
+
+        init(task: URLSessionDataTask, index: Int, start: Int64, end: Int64) {
+            self.task = task; self.index = index; self.start = start; self.end = end
+        }
+        var length: Int64 { end - start + 1 }
     }
 
     init(endpoint: UpdateEndpoint = .production, directory: URL,
@@ -131,6 +154,7 @@ final class UpdateClient {
         queue = OperationQueue()
         queue.name = "ScarLog.Updater"
         queue.maxConcurrentOperationCount = 1
+        configuration.httpMaximumConnectionsPerHost = Self.rangeConcurrency
         delegate = UpdateSessionDelegate()
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 600
@@ -163,10 +187,12 @@ final class UpdateClient {
         return false
     }
 
-    private static func request(_ url: URL, timeout: TimeInterval) -> URLRequest {
+    private static func request(_ url: URL, timeout: TimeInterval, range: String? = nil) -> URLRequest {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = "GET"
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let range { request.setValue(range, forHTTPHeaderField: "Range") }
         return request
     }
 
@@ -199,9 +225,25 @@ final class UpdateClient {
                 let handle: FileHandle
                 do { handle = try FileHandle(forWritingTo: staging) }
                 catch { try? FileManager.default.removeItem(at: staging); throw UpdateFailure.saveFailed }
-                let task = self.session.dataTask(with: Self.request(url, timeout: 60))
-                self.package = PackageTransfer(task: task, expectedInfo: expectedInfo, stagingURL: staging,
-                                               handle: handle, completion: completion)
+                guard let size = expectedInfo.size, size > 0 else {
+                    try? handle.close(); try? FileManager.default.removeItem(at: staging)
+                    throw UpdateFailure.invalidManifest
+                }
+                do { try handle.truncate(atOffset: UInt64(size)) }
+                catch {
+                    try? handle.close(); try? FileManager.default.removeItem(at: staging)
+                    throw UpdateFailure.saveFailed
+                }
+                let partSize = (size + Int64(Self.rangeConcurrency) - 1) / Int64(Self.rangeConcurrency)
+                let partCount = Int((size + partSize - 1) / partSize)
+                let transfer = PackageTransfer(url: url, expectedInfo: expectedInfo, stagingURL: staging,
+                                               handle: handle, partSize: partSize, partCount: partCount,
+                                               completion: completion)
+                let end = min(size - 1, partSize - 1)
+                let task = self.session.dataTask(with: Self.request(url, timeout: 60,
+                                                                   range: "bytes=0-\(end)"))
+                transfer.segments[task.taskIdentifier] = PackageSegment(task: task, index: 0, start: 0, end: end)
+                self.package = transfer
                 task.resume()
             } catch let error as UpdateFailure { self.deliver(.failure(error), to: completion) }
             catch { self.deliver(.failure(.saveFailed), to: completion) }
@@ -210,22 +252,56 @@ final class UpdateClient {
 
     fileprivate func received(_ response: URLResponse, task: URLSessionDataTask,
                               completion: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard manifest?.task === task || package?.task === task else { completion(.cancel); return }
-        let failure: UpdateFailure?
-        if let http = response as? HTTPURLResponse {
-            if http.statusCode != 200 { failure = .httpStatus(http.statusCode) }
-            else if http.url != task.originalRequest?.url { failure = .invalidResponse }
-            else { failure = nil }
-        } else { failure = .invalidResponse }
-        if let failure {
-            completion(.cancel)
-            if manifest?.task === task { finishManifest(.failure(failure)) }
-            if package?.task === task { failPackage(failure) }
+        if let current = manifest, current.task === task {
+            guard let http = response as? HTTPURLResponse else {
+                completion(.cancel); finishManifest(.failure(.invalidResponse)); return
+            }
+            guard http.statusCode == 200 else {
+                completion(.cancel); finishManifest(.failure(.httpStatus(http.statusCode))); return
+            }
+            guard http.url == task.originalRequest?.url else {
+                completion(.cancel); finishManifest(.failure(.invalidResponse)); return
+            }
+            current.accepted = true
+            completion(.allow)
             return
         }
-        if let current = manifest, current.task === task { current.accepted = true }
-        if let current = package, current.task === task { current.accepted = true }
+
+        guard let current = package,
+              let segment = current.segments[task.taskIdentifier], segment.task === task,
+              let size = current.expectedInfo.size,
+              let http = response as? HTTPURLResponse,
+              http.url == current.url else {
+            completion(.cancel)
+            if let current = package, let segment = current.segments[task.taskIdentifier] {
+                retryPackageSegment(segment, failure: .invalidResponse)
+            }
+            return
+        }
+
+        if segment.index == 0 && !current.rangeSupported && http.statusCode == 200 {
+            guard hasContentLength(http, equal: size) else {
+                completion(.cancel); retryPackageSegment(segment, failure: .sizeMismatch); return
+            }
+            segment.fallback = true; segment.accepted = true; current.fallback = true
+            completion(.allow)
+            return
+        }
+
+        guard http.statusCode == 206 else {
+            completion(.cancel); retryPackageSegment(segment, failure: .httpStatus(http.statusCode)); return
+        }
+        guard hasContentRange(http.value(forHTTPHeaderField: "Content-Range"),
+                              start: segment.start, end: segment.end, total: size),
+              hasContentLength(http, equal: segment.length) else {
+            completion(.cancel); retryPackageSegment(segment, failure: .invalidResponse); return
+        }
+
+        segment.accepted = true
+        let startsRemaining = segment.index == 0 && !current.rangeSupported
+        if startsRemaining { current.rangeSupported = true }
         completion(.allow)
+        if startsRemaining { startRemainingSegments(current) }
     }
 
     fileprivate func received(_ data: Data, task: URLSessionDataTask) {
@@ -234,17 +310,20 @@ final class UpdateClient {
                 task.cancel(); finishManifest(.failure(.manifestTooLarge)); return
             }
             current.bytes.append(data)
-        } else if let current = package, current.task === task, current.accepted {
-            guard let expectedSize = current.expectedInfo.size,
-                  Int64(data.count) <= expectedSize - current.received else {
-                task.cancel(); failPackage(.sizeMismatch); return
+        } else if let current = package,
+                  let segment = current.segments[task.taskIdentifier], segment.task === task,
+                  segment.accepted, let handle = current.handle,
+                  let expectedSize = current.expectedInfo.size {
+            let expected = segment.fallback ? expectedSize : segment.length
+            guard Int64(data.count) <= expected - segment.received else {
+                retryPackageSegment(segment, failure: .sizeMismatch); return
             }
             do {
-                guard let handle = current.handle else { throw UpdateFailure.saveFailed }
+                let offset = segment.fallback ? segment.received : segment.start + segment.received
+                try handle.seek(toOffset: UInt64(offset))
                 try handle.write(contentsOf: data)
-                current.digest.update(data: data)
-                current.received += Int64(data.count)
-            } catch { task.cancel(); failPackage(.saveFailed) }
+                segment.received += Int64(data.count)
+            } catch { failPackage(.saveFailed) }
         }
     }
 
@@ -258,25 +337,113 @@ final class UpdateClient {
                 finishManifest(.success(info))
             } catch let failure as UpdateFailure { finishManifest(.failure(failure)) }
             catch { finishManifest(.failure(.invalidManifest)) }
-        } else if let current = package, current.task === task {
-            guard error == nil else { failPackage(.transport); return }
-            guard current.accepted else { failPackage(.invalidResponse); return }
-            guard let expectedSize = current.expectedInfo.size, current.received == expectedSize
-            else { failPackage(.sizeMismatch); return }
-            let md5 = current.digest.finalize().map { String(format: "%02x", $0) }.joined()
-            guard md5 == current.expectedInfo.md5?.lowercased() else { failPackage(.md5Mismatch); return }
-            do {
-                try current.handle?.close(); current.handle = nil
-                let destination = directory.appendingPathComponent("ScarLog-\(current.expectedInfo.version).ipa")
-                if FileManager.default.fileExists(atPath: destination.path) {
-                    let values = try destination.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                    guard values.isRegularFile == true, values.isSymbolicLink != true else { throw UpdateFailure.saveFailed }
-                    _ = try FileManager.default.replaceItemAt(destination, withItemAt: current.stagingURL)
-                } else { try FileManager.default.moveItem(at: current.stagingURL, to: destination) }
-                package = nil
-                deliver(.success(destination), to: current.completion)
-            } catch { failPackage(.saveFailed) }
+        } else if let current = package,
+                  let segment = current.segments[task.taskIdentifier], segment.task === task {
+            guard error == nil else { retryPackageSegment(segment, failure: .transport); return }
+            guard segment.accepted else { retryPackageSegment(segment, failure: .invalidResponse); return }
+            let expected = segment.fallback ? current.expectedInfo.size ?? 0 : segment.length
+            guard segment.received == expected else {
+                retryPackageSegment(segment, failure: .sizeMismatch); return
+            }
+            current.segments.removeValue(forKey: task.taskIdentifier)
+            if segment.fallback {
+                current.completedSegments.insert(0)
+            } else {
+                current.completedSegments.insert(segment.index)
+            }
+            if current.fallback || current.completedSegments.count == current.partCount {
+                finishPackage(current)
+            }
         }
+    }
+
+    private func startRemainingSegments(_ current: PackageTransfer) {
+        guard package === current, let size = current.expectedInfo.size else { return }
+        for index in 1..<current.partCount {
+            let start = Int64(index) * current.partSize
+            let end = min(size - 1, start + current.partSize - 1)
+            let task = session.dataTask(with: Self.request(current.url, timeout: 60,
+                                                           range: "bytes=\(start)-\(end)"))
+            current.segments[task.taskIdentifier] = PackageSegment(task: task, index: index,
+                                                                   start: start, end: end)
+            task.resume()
+        }
+    }
+
+    private func retryPackageSegment(_ segment: PackageSegment, failure: UpdateFailure) {
+        guard let current = package, current.segments[segment.task.taskIdentifier] === segment else { return }
+        current.segments.removeValue(forKey: segment.task.taskIdentifier)
+        segment.task.cancel()
+        if segment.retries >= Self.maximumRangeRetries {
+            failPackage(failure)
+            return
+        }
+        segment.retries += 1
+        segment.received = 0; segment.accepted = false; segment.fallback = false
+        let range = "bytes=\(segment.start)-\(segment.end)"
+        let task = session.dataTask(with: Self.request(current.url, timeout: 60, range: range))
+        segment.task = task
+        current.segments[task.taskIdentifier] = segment
+        task.resume()
+    }
+
+    private func hasContentRange(_ value: String?, start: Int64, end: Int64, total: Int64) -> Bool {
+        guard let value else { return false }
+        let components = value.split(separator: " ", omittingEmptySubsequences: false)
+        guard components.count == 2, components[0] == "bytes" else { return false }
+        let totalParts = components[1].split(separator: "/", omittingEmptySubsequences: false)
+        guard totalParts.count == 2 else { return false }
+        let bounds = totalParts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2,
+              let actualStart = decimal(bounds[0]), let actualEnd = decimal(bounds[1]),
+              let actualTotal = decimal(totalParts[1]) else { return false }
+        return actualStart == start && actualEnd == end && actualTotal == total
+    }
+
+    private func decimal(_ value: Substring) -> Int64? {
+        guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return Int64(value)
+    }
+
+    private func hasContentLength(_ response: HTTPURLResponse, equal expected: Int64) -> Bool {
+        guard let value = response.value(forHTTPHeaderField: "Content-Length") else { return true }
+        guard let length = Int64(value) else { return false }
+        return length == expected
+    }
+
+    private func finishPackage(_ current: PackageTransfer) {
+        guard package === current, let expectedSize = current.expectedInfo.size else { return }
+        do {
+            try current.handle?.synchronize()
+            try current.handle?.close(); current.handle = nil
+            let attributes = try FileManager.default.attributesOfItem(atPath: current.stagingURL.path)
+            guard (attributes[.size] as? NSNumber)?.int64Value == expectedSize else {
+                throw UpdateFailure.sizeMismatch
+            }
+            let md5 = try packageMD5(current.stagingURL)
+            guard md5 == current.expectedInfo.md5?.lowercased() else { throw UpdateFailure.md5Mismatch }
+            let destination = directory.appendingPathComponent("ScarLog-\(current.expectedInfo.version).ipa")
+            if FileManager.default.fileExists(atPath: destination.path) {
+                let values = try destination.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { throw UpdateFailure.saveFailed }
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: current.stagingURL)
+            } else { try FileManager.default.moveItem(at: current.stagingURL, to: destination) }
+            package = nil
+            deliver(.success(destination), to: current.completion)
+        } catch let failure as UpdateFailure { failPackage(failure) }
+        catch { failPackage(.saveFailed) }
+    }
+
+    private func packageMD5(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var digest = Insecure.MD5()
+        while true {
+            let data = try handle.read(upToCount: 1024 * 1024) ?? Data()
+            if data.isEmpty { break }
+            digest.update(data: data)
+        }
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func finishManifest(_ result: Result<UpdateInfo, UpdateFailure>) {
@@ -288,6 +455,9 @@ final class UpdateClient {
     private func failPackage(_ failure: UpdateFailure) {
         guard let current = package else { return }
         package = nil
+        let tasks = current.segments.values.map(\.task)
+        current.segments.removeAll()
+        for task in tasks { task.cancel() }
         try? current.handle?.close()
         try? FileManager.default.removeItem(at: current.stagingURL)
         deliver(.failure(failure), to: current.completion)
