@@ -42,7 +42,7 @@
 	</array>
 
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>查找并配对身边的 SCAR-C3 灯带控制器，验证加密蓝牙收发。</string>
+	<string>查找并配对身边的 SCAR-C3 灯带控制器，验证加密蓝牙收发与灯带点亮测试。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于连接车机，拉取 Scar 桌面日志</string>
 	<key>NSAppTransportSecurity</key>
