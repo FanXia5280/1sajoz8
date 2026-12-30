@@ -123,6 +123,14 @@ struct ContentView: View {
             }
             .padding(.vertical)
             .navigationTitle("Scar 日志")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    NavigationLink(destination: C3TestView()) {
+                        Label("灯带", systemImage: "antenna.radiowaves.left.and.right")
+                            .labelStyle(.titleAndIcon)
+                    }
+                }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .alert("发现新版本 \(updater.info?.version ?? "")", isPresented: $updater.showUpdate) {
                 Button("稍后") { updater.info = nil }
